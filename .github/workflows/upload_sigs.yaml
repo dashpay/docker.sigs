@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          curl --fail --silent --show-error --location --proto '=https' \
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
             --output cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
           echo "${COSIGN_SHA256}  cosign" | sha256sum --check --strict
           install -D -m 0755 cosign "$RUNNER_TEMP/cosign-bin/cosign"

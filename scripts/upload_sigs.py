@@ -87,15 +87,18 @@ def invalid_constant(value):
     raise ValueError(f"invalid JSON constant {value}")
 
 
-def payload_version(payload, digest):
-    obj = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_keys,
-                     parse_constant=invalid_constant)
+def load_json(raw):
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys,
+                      parse_constant=invalid_constant)
+
+
+def check_claims(obj, digest, *, versioned):
     try:
         critical = obj["critical"]
         claim_type = critical["type"]
         reference = critical["identity"]["docker-reference"]
         manifest = critical["image"]["docker-manifest-digest"]
-        version = obj["optional"]["version"]
+        version = obj["optional"]["version"] if versioned else None
     except (KeyError, TypeError) as error:
         raise ValueError("missing or malformed payload claims") from error
     if claim_type != CLAIM_TYPE:
@@ -104,7 +107,7 @@ def payload_version(payload, digest):
         raise ValueError("unexpected docker-reference")
     if manifest != "sha256:" + digest:
         raise ValueError("docker-manifest-digest does not match filename")
-    if not isinstance(version, str) or not VERSION.fullmatch(version):
+    if versioned and (not isinstance(version, str) or not VERSION.fullmatch(version)):
         raise ValueError("invalid optional.version")
     return version
 
@@ -119,6 +122,18 @@ def legacy_payload(digest):
         "optional": None,
     }
     return json.dumps(claims, separators=(",", ":")).encode("ascii")
+
+
+def verify_offline(key, signature, payload):
+    with tempfile.TemporaryDirectory() as tmp:
+        raw_der = Path(tmp, "signature.der")
+        raw_der.write_bytes(base64.b64decode(signature, validate=True))
+        message = Path(tmp, "payload")
+        message.write_bytes(payload)
+        result = subprocess.run(["openssl", "dgst", "-sha256", "-verify", key, "-signature",
+                                 raw_der, message], capture_output=True, text=True)
+        if result.returncode:
+            raise ValueError(f"OpenSSL signature verification failed: {result.stderr.strip() or result.stdout.strip()}")
 
 
 def validate(directory):
@@ -142,11 +157,12 @@ def validate(directory):
             signature = read_signature(paths["cosig"])
             if "payload" in paths:
                 payload = read_bounded(paths["payload"], 8192)
-                version = payload_version(payload, digest)
+                version = check_claims(load_json(payload), digest, versioned=True)
             elif digest in LEGACY:
                 payload, version = legacy_payload(digest), None
             else:
                 raise ValueError("missing .payload")
+            verify_offline(directory / "dashd.pub", signature, payload)
         except (ValueError, RecursionError) as error:
             raise ValueError(f"{digest}: {error}") from error
         records.append(Signature(digest, payload, signature, version))
@@ -185,12 +201,26 @@ def contains_pair(manifest, payload_hash, signature):
                and layer.get("annotations", {}).get(ANNOTATION) == signature for layer in layers)
 
 
+def verify_published(record, key, image):
+    verify = ["cosign", "verify", "--output=json", "--key", str(key)]
+    if record.version is not None:
+        verify.extend(["-a", "version=" + record.version])
+    result = subprocess.run(verify + [image], check=True, stdout=subprocess.PIPE)
+    entries = load_json(result.stdout)
+    if isinstance(entries, list):
+        for entry in entries:
+            try:
+                version = check_claims(entry, record.digest, versioned=record.version is not None)
+            except ValueError:
+                continue
+            if version == record.version:
+                return
+    raise ValueError(f"{image}: no verified signature has the expected simple-signing claims")
+
+
 def upload(record, key):
     image = f"docker.io/{REPOSITORY}@sha256:{record.digest}"
     payload_hash = "sha256:" + hashlib.sha256(record.payload).hexdigest()
-    verify = ["cosign", "verify", "--key", str(key)]
-    if record.version is not None:
-        verify.extend(["-a", "version=" + record.version])
 
     # Cosign attaches signature file contents verbatim, including any final newline.
     with tempfile.TemporaryDirectory() as tmp:
@@ -198,14 +228,14 @@ def upload(record, key):
         signature = Path(tmp, "signature")
         payload.write_bytes(record.payload)
         signature.write_bytes(record.signature.encode("ascii"))
-        pair = ["--payload", str(payload), "--signature", str(signature), image]
-        subprocess.run(verify + pair, check=True)
+        subprocess.run(["cosign", "verify-blob", "--key", str(key), "--signature",
+                        str(signature), str(payload)], check=True)
         if not contains_pair(fetch_manifest(record.digest), payload_hash, record.signature):
-            subprocess.run(["cosign", "attach", "signature"] + pair, check=True)
+            subprocess.run(["cosign", "attach", "signature", "--payload", str(payload),
+                            "--signature", str(signature), image], check=True)
             if not contains_pair(fetch_manifest(record.digest), payload_hash, record.signature):
                 raise ValueError(f"{image}: signature pair missing on registry readback")
-    if record.version is not None:
-        subprocess.run(verify + [image], check=True)
+    verify_published(record, key, image)
 
 
 if __name__ == "__main__":

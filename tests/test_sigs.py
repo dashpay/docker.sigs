@@ -20,9 +20,14 @@ class SignaturesTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name, "dashd")
+        self.root.mkdir()
+        self.private_key = Path(directory.name, "signing.key")
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout",
+                        "-out", self.private_key], check=True)
+        subprocess.run(["openssl", "pkey", "-in", self.private_key, "-pubout",
+                        "-out", self.root / "dashd.pub"], check=True)
         self.sig = self.root / (DIGEST + ".cosig")
-        self.sig.write_bytes(SIGNATURE + b"\n")
         self.payload = self.root / (DIGEST + ".payload")
         self.claims = {
             "critical": {
@@ -36,6 +41,23 @@ class SignaturesTest(unittest.TestCase):
 
     def write_claims(self):
         self.payload.write_text(json.dumps(self.claims, indent=2) + "\n", encoding="utf-8")
+        self.sign_payload()
+
+    def sign_payload(self):
+        raw = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign",
+                                       self.private_key, self.payload])
+        self.sig.write_bytes(base64.b64encode(raw) + b"\n")
+
+    def test_offline_validation_binds_exact_payload_and_signature(self):
+        self.assertEqual(len(sigs.validate(self.root)), 1)
+        original = self.payload.read_bytes()
+        self.payload.write_bytes(original + b" ")
+        with self.assertRaisesRegex(ValueError, "signature verification failed"):
+            sigs.validate(self.root)
+        self.payload.write_bytes(original)
+        self.sig.write_bytes(next(DASHD.glob("*.cosig")).read_bytes())
+        with self.assertRaisesRegex(ValueError, "signature verification failed"):
+            sigs.validate(self.root)
 
     def test_legacy_payload_hashes_match_published_layers(self):
         # Docker Hub layer digests bind the exact historical serialization.
@@ -49,6 +71,7 @@ class SignaturesTest(unittest.TestCase):
         }
         self.sig.unlink()
         self.payload.unlink()
+        shutil.copy(DASHD / "dashd.pub", self.root)
         for prefix in expected:
             real, = DASHD.glob(prefix + "*.cosig")
             shutil.copy(real, self.root)
@@ -56,6 +79,10 @@ class SignaturesTest(unittest.TestCase):
         self.assertEqual({s.digest for s in records}, sigs.LEGACY)
         self.assertEqual({s.digest[:8]: hashlib.sha256(s.payload).hexdigest()
                           for s in records}, expected)
+        first, second, *_ = sorted(self.root.glob("*.cosig"))
+        first.write_bytes(second.read_bytes())
+        with self.assertRaisesRegex(ValueError, "signature verification failed"):
+            sigs.validate(self.root)
 
     def test_requires_matching_files(self):
         self.sig.unlink()
@@ -126,9 +153,11 @@ class SignaturesTest(unittest.TestCase):
                     body.replace(b'"version":', b'"extra": NaN, "version":')):
             with self.subTest(payload=bad[:80]):
                 self.payload.write_bytes(bad)
+                self.sign_payload()
                 with self.assertRaises(ValueError):
                     sigs.validate(self.root)
         self.payload.write_bytes(body.ljust(8192))
+        self.sign_payload()
         self.assertEqual(len(sigs.validate(self.root)[0].payload), 8192)
 
     def test_requires_canonical_base64_and_bounded_der(self):
@@ -139,22 +168,24 @@ class SignaturesTest(unittest.TestCase):
             with self.subTest(signature=bad):
                 self.sig.write_bytes(bad)
                 with self.assertRaises(ValueError):
-                    sigs.validate(self.root)
+                    sigs.read_signature(self.sig)
 
     def upload_inputs(self):
-        record, = sigs.validate(self.root)
+        record = sigs.Signature(DIGEST, self.payload.read_bytes(),
+                                self.sig.read_text().strip(), "24.0.6")
         layer = {"digest": "sha256:" + hashlib.sha256(self.payload.read_bytes()).hexdigest(),
                  "mediaType": sigs.MEDIA_TYPE,
-                 "annotations": {sigs.ANNOTATION: SIGNATURE.decode()}}
+                 "annotations": {sigs.ANNOTATION: record.signature}}
         return record, layer
 
     @patch("scripts.upload_sigs.subprocess.run")
     @patch("scripts.upload_sigs.fetch_manifest")
     def test_matching_pair_skips_write_and_still_verifies_version(self, fetch, run):
         record, layer = self.upload_inputs()
+        run.return_value.stdout = json.dumps([{}, self.claims]).encode()
         fetch.return_value = {"layers": [layer, layer]}
         sigs.upload(record, DASHD / "dashd.pub")
-        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["verify", "verify"])
+        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["verify-blob", "verify"])
         fetch.assert_called_once_with(DIGEST)
         self.assertIn("version=24.0.6", run.call_args.args[0])
         self.assertNotIn("--signature", run.call_args.args[0])
@@ -170,22 +201,24 @@ class SignaturesTest(unittest.TestCase):
                 with self.subTest(before=before, after=after):
                     calls = []
 
-                    def cosign(cmd, *, check):
+                    def cosign(cmd, *, check, stdout=None):
                         self.assertTrue(check)
                         calls.append(cmd[1])
                         if "--signature" in cmd:
-                            self.assertEqual(Path(cmd[cmd.index("--signature") + 1]).read_bytes(), SIGNATURE)
-                            self.assertEqual(Path(cmd[cmd.index("--payload") + 1]).read_bytes(), record.payload)
+                            self.assertEqual(Path(cmd[cmd.index("--signature") + 1]).read_text(), record.signature)
+                            payload = cmd[-1] if cmd[1] == "verify-blob" else cmd[cmd.index("--payload") + 1]
+                            self.assertEqual(Path(payload).read_bytes(), record.payload)
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([self.claims]).encode())
 
                     run.side_effect = cosign
                     fetch.side_effect = [before, after]
                     if after and layer in after["layers"]:
                         sigs.upload(record, DASHD / "dashd.pub")
-                        self.assertEqual(calls, ["verify", "attach", "verify"])
+                        self.assertEqual(calls, ["verify-blob", "attach", "verify"])
                     else:
                         with self.assertRaisesRegex(ValueError, "readback"):
                             sigs.upload(record, DASHD / "dashd.pub")
-                        self.assertEqual(calls, ["verify", "attach"])
+                        self.assertEqual(calls, ["verify-blob", "attach"])
                     self.assertEqual([c.args for c in fetch.call_args_list], [(DIGEST,), (DIGEST,)])
                     fetch.reset_mock()
 
@@ -196,7 +229,43 @@ class SignaturesTest(unittest.TestCase):
         run.side_effect = subprocess.CalledProcessError(1, "cosign verify")
         with self.assertRaises(subprocess.CalledProcessError):
             sigs.upload(record, DASHD / "dashd.pub")
-        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["verify"])
+        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["verify-blob"])
+        fetch.assert_not_called()
+
+    @patch("scripts.upload_sigs.subprocess.run")
+    @patch("scripts.upload_sigs.fetch_manifest")
+    def test_post_attach_requires_expected_claims_in_one_verified_signature(self, fetch, run):
+        record, layer = self.upload_inputs()
+        critical = self.claims["critical"]
+        wrong_identity = dict(critical, identity={"docker-reference": "other/dashd"})
+        for output in ([], self.claims, [{"subject": [], "predicateType": "attestation"}],
+                       [dict(self.claims, critical=dict(critical, type="attestation"))],
+                       [dict(self.claims, critical=dict(critical, identity={}))],
+                       [dict(self.claims, critical=dict(critical, image={}))],
+                       [dict(self.claims, critical=dict(critical, image={"docker-manifest-digest": "sha256:" + "b" * 64}))],
+                       [dict(self.claims, optional=None)], [dict(self.claims, optional={"version": "23.0.0"})],
+                       [dict(self.claims, critical=wrong_identity), dict(self.claims, optional={})]):
+            with self.subTest(output=output):
+                fetch.side_effect = [None, {"layers": [layer]}]
+                run.return_value.stdout = json.dumps(output).encode()
+                with self.assertRaisesRegex(ValueError, "verified.*claims"):
+                    sigs.upload(record, self.root / "dashd.pub")
+
+    @patch("scripts.upload_sigs.subprocess.run")
+    @patch("scripts.upload_sigs.fetch_manifest")
+    def test_legacy_also_requires_verified_simple_signing_claims(self, fetch, run):
+        digest = min(sigs.LEGACY)
+        record = sigs.Signature(digest, sigs.legacy_payload(digest),
+                                (DASHD / (digest + ".cosig")).read_text().strip(), None)
+        fetch.return_value = {"layers": [{"digest": "sha256:" + hashlib.sha256(record.payload).hexdigest(),
+                                          "mediaType": sigs.MEDIA_TYPE,
+                                          "annotations": {sigs.ANNOTATION: record.signature}}]}
+        run.return_value.stdout = b"[{}]"
+        with self.assertRaisesRegex(ValueError, "verified.*claims"):
+            sigs.upload(record, DASHD / "dashd.pub")
+        run.return_value.stdout = b"[" + record.payload + b"]"
+        sigs.upload(record, DASHD / "dashd.pub")
+        self.assertNotIn("-a", run.call_args.args[0])
 
     @patch("scripts.upload_sigs.HTTPSConnection")
     def test_registry_errors_and_redirects_stop_the_lookup(self, connect):
