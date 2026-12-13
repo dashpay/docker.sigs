@@ -2,39 +2,43 @@ name: Verify and Upload Signatures to Docker Hub
 
 on:
   push:
-    branches:
-      - master  # Adjust the branch as necessary
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upload-sigs
+  cancel-in-progress: false
 
 jobs:
-  verify-and-upload-sigs:
+  upload:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Set up Cosign
+      - name: Install Cosign
+        env:
+          COSIGN_VERSION: v2.6.6
+          COSIGN_SHA256: 5fa3aa8eb78b8bdb29f129ee080a7581b411fa2240e270174f8b0ce18ef78905
         run: |
-          COSIGN_VERSION=$(curl -s https://api.github.com/repos/sigstore/cosign/releases/latest | jq -r .tag_name)
-          curl -LO "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
-          chmod +x cosign-linux-amd64
-          sudo mv cosign-linux-amd64 /usr/local/bin/cosign
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --proto '=https' \
+            --output cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  cosign" | sha256sum --check --strict
+          install -D -m 0755 cosign "$RUNNER_TEMP/cosign-bin/cosign"
+          echo "$RUNNER_TEMP/cosign-bin" >> "$GITHUB_PATH"
 
-      - name: Login to DockerHub
-        uses: docker/login-action@v2
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Verify and attach signatures to Docker images
+      - name: Verify and upload signatures
         run: |
-          sig_dir="dashd"  # Adjust this to your specific directory
-          pub_key="dashd/dashd.pub"   # Adjust this to your public key
-          for sigfile in $(find $sig_dir -name '*.cosig'); do
-            digest=$(basename $sigfile .cosig)
-            image="dashpay/dashd@sha256:$digest"
-            # Verify the signature
-            cosign verify --key $pub_key --signature $sigfile $image && \
-            # Attach the signature if verification is successful
-            cosign attach signature --signature $sigfile $image
-          done
+          set -euo pipefail
+          python3 scripts/upload_sigs.py upload
