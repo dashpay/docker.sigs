@@ -14,7 +14,8 @@ import tempfile
 
 
 REPOSITORY = "dashpay/dashd"
-KEY = Path("dashd/dashd.pub")
+KEY_DIR = Path("dashd")
+KEY_FILES = ("dashd.pub", "dashd.pub.asc", "dashd-p256.pub", "dashd-p256.pub.asc")
 MEDIA_TYPE = "application/vnd.dev.cosign.simplesigning.v1+json"
 ANNOTATION = "dev.cosignproject.cosign/signature"
 MANIFEST_TYPES = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
@@ -34,11 +35,27 @@ LEGACY = {
 
 
 @dataclass(frozen=True)
+class Key:
+    path: Path
+    digest: str
+    tlog: bool
+
+
+def current_key(directory):
+    return Key(directory / "dashd.pub", "sha384", False)
+
+
+def legacy_key(directory):
+    return Key(directory / "dashd-p256.pub", "sha256", True)
+
+
+@dataclass(frozen=True)
 class Signature:
     digest: str
     payload: bytes
     signature: str
     version: str | None
+    key: Key
 
 
 def read_bounded(path, limit):
@@ -124,13 +141,18 @@ def legacy_payload(digest):
     return json.dumps(claims, separators=(",", ":")).encode("ascii")
 
 
+def cosign_key_args(key):
+    args = ["--key", str(key.path), "--signature-digest-algorithm", key.digest]
+    return args if key.tlog else args + ["--insecure-ignore-tlog=true"]
+
+
 def verify_offline(key, signature, payload):
     with tempfile.TemporaryDirectory() as tmp:
         raw_der = Path(tmp, "signature.der")
         raw_der.write_bytes(base64.b64decode(signature, validate=True))
         message = Path(tmp, "payload")
         message.write_bytes(payload)
-        result = subprocess.run(["openssl", "dgst", "-sha256", "-verify", key, "-signature",
+        result = subprocess.run(["openssl", "dgst", "-" + key.digest, "-verify", key.path, "-signature",
                                  raw_der, message], capture_output=True, text=True)
         if result.returncode:
             raise ValueError(f"OpenSSL signature verification failed: {result.stderr.strip() or result.stdout.strip()}")
@@ -141,7 +163,7 @@ def validate(directory):
     for path in sorted(directory.iterdir()):
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"expected a regular file: {path}")
-        if path.name in ("dashd.pub", "dashd.pub.asc"):
+        if path.name in KEY_FILES:
             continue
         match = FILENAME.fullmatch(path.name)
         if not match:
@@ -158,14 +180,15 @@ def validate(directory):
             if "payload" in paths:
                 payload = read_bounded(paths["payload"], 8192)
                 version = check_claims(load_json(payload), digest, versioned=True)
+                key = current_key(directory)
             elif digest in LEGACY:
-                payload, version = legacy_payload(digest), None
+                payload, version, key = legacy_payload(digest), None, legacy_key(directory)
             else:
                 raise ValueError("missing .payload")
-            verify_offline(directory / "dashd.pub", signature, payload)
+            verify_offline(key, signature, payload)
         except (ValueError, RecursionError) as error:
             raise ValueError(f"{digest}: {error}") from error
-        records.append(Signature(digest, payload, signature, version))
+        records.append(Signature(digest, payload, signature, version, key))
     return records
 
 
@@ -201,8 +224,8 @@ def contains_pair(manifest, payload_hash, signature):
                and layer.get("annotations", {}).get(ANNOTATION) == signature for layer in layers)
 
 
-def verify_published(record, key, image):
-    verify = ["cosign", "verify", "--output=json", "--key", str(key)]
+def verify_published(record, image):
+    verify = ["cosign", "verify", "--output=json", *cosign_key_args(record.key)]
     if record.version is not None:
         verify.extend(["-a", "version=" + record.version])
     result = subprocess.run(verify + [image], check=True, stdout=subprocess.PIPE)
@@ -218,7 +241,7 @@ def verify_published(record, key, image):
     raise ValueError(f"{image}: no verified signature has the expected simple-signing claims")
 
 
-def upload(record, key):
+def upload(record):
     image = f"docker.io/{REPOSITORY}@sha256:{record.digest}"
     payload_hash = "sha256:" + hashlib.sha256(record.payload).hexdigest()
 
@@ -228,14 +251,14 @@ def upload(record, key):
         signature = Path(tmp, "signature")
         payload.write_bytes(record.payload)
         signature.write_bytes(record.signature.encode("ascii"))
-        subprocess.run(["cosign", "verify-blob", "--key", str(key), "--signature",
+        subprocess.run(["cosign", "verify-blob", *cosign_key_args(record.key), "--signature",
                         str(signature), str(payload)], check=True)
         if not contains_pair(fetch_manifest(record.digest), payload_hash, record.signature):
             subprocess.run(["cosign", "attach", "signature", "--payload", str(payload),
                             "--signature", str(signature), image], check=True)
             if not contains_pair(fetch_manifest(record.digest), payload_hash, record.signature):
                 raise ValueError(f"{image}: signature pair missing on registry readback")
-    verify_published(record, key, image)
+    verify_published(record, image)
 
 
 if __name__ == "__main__":
@@ -243,10 +266,10 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=("validate", "upload"))
     args = parser.parse_args()
     try:
-        records = validate(KEY.parent)
+        records = validate(KEY_DIR)
         print(f"Validated {len(records)} signature files.", flush=True)
         if args.command == "upload":
             for record in records:
-                upload(record, KEY)
+                upload(record)
     except ValueError as error:
         parser.exit(1, f"{error}\n")

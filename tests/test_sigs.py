@@ -11,7 +11,10 @@ from unittest.mock import patch
 from scripts import upload_sigs as sigs
 
 
-DASHD = Path(__file__).resolve().parents[1] / "dashd"
+ROOT = Path(__file__).resolve().parents[1]
+DASHD = ROOT / "dashd"
+RELEASE_DIGEST = "89d7f16dc4f8b17ddf6b25b695d28adc15d51a8c95f30c670f1e0ffefd412e65"
+YUBICO_PIV_ROOT_SHA256 = "63ECE914E54DD87915F34033C85AF4C0696BA1512F8ADD66CED738331207B546"
 DIGEST = "a" * 64
 SIGNATURE = base64.b64encode(bytes.fromhex("3006020101020101"))
 
@@ -23,7 +26,7 @@ class SignaturesTest(unittest.TestCase):
         self.root = Path(directory.name, "dashd")
         self.root.mkdir()
         self.private_key = Path(directory.name, "signing.key")
-        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout",
+        subprocess.run(["openssl", "ecparam", "-name", "secp384r1", "-genkey", "-noout",
                         "-out", self.private_key], check=True)
         subprocess.run(["openssl", "pkey", "-in", self.private_key, "-pubout",
                         "-out", self.root / "dashd.pub"], check=True)
@@ -44,7 +47,7 @@ class SignaturesTest(unittest.TestCase):
         self.sign_payload()
 
     def sign_payload(self):
-        raw = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign",
+        raw = subprocess.check_output(["openssl", "dgst", "-sha384", "-sign",
                                        self.private_key, self.payload])
         self.sig.write_bytes(base64.b64encode(raw) + b"\n")
 
@@ -71,7 +74,7 @@ class SignaturesTest(unittest.TestCase):
         }
         self.sig.unlink()
         self.payload.unlink()
-        shutil.copy(DASHD / "dashd.pub", self.root)
+        shutil.copy(DASHD / "dashd-p256.pub", self.root)
         for prefix in expected:
             real, = DASHD.glob(prefix + "*.cosig")
             shutil.copy(real, self.root)
@@ -172,7 +175,7 @@ class SignaturesTest(unittest.TestCase):
 
     def upload_inputs(self):
         record = sigs.Signature(DIGEST, self.payload.read_bytes(),
-                                self.sig.read_text().strip(), "24.0.6")
+                                self.sig.read_text().strip(), "24.0.6", sigs.current_key(self.root))
         layer = {"digest": "sha256:" + hashlib.sha256(self.payload.read_bytes()).hexdigest(),
                  "mediaType": sigs.MEDIA_TYPE,
                  "annotations": {sigs.ANNOTATION: record.signature}}
@@ -184,7 +187,7 @@ class SignaturesTest(unittest.TestCase):
         record, layer = self.upload_inputs()
         run.return_value.stdout = json.dumps([{}, self.claims]).encode()
         fetch.return_value = {"layers": [layer, layer]}
-        sigs.upload(record, DASHD / "dashd.pub")
+        sigs.upload(record)
         self.assertEqual([c.args[0][1] for c in run.call_args_list], ["verify-blob", "verify"])
         fetch.assert_called_once_with(DIGEST)
         self.assertIn("version=24.0.6", run.call_args.args[0])
@@ -213,11 +216,11 @@ class SignaturesTest(unittest.TestCase):
                     run.side_effect = cosign
                     fetch.side_effect = [before, after]
                     if after and layer in after["layers"]:
-                        sigs.upload(record, DASHD / "dashd.pub")
+                        sigs.upload(record)
                         self.assertEqual(calls, ["verify-blob", "attach", "verify"])
                     else:
                         with self.assertRaisesRegex(ValueError, "readback"):
-                            sigs.upload(record, DASHD / "dashd.pub")
+                            sigs.upload(record)
                         self.assertEqual(calls, ["verify-blob", "attach"])
                     self.assertEqual([c.args for c in fetch.call_args_list], [(DIGEST,), (DIGEST,)])
                     fetch.reset_mock()
@@ -228,7 +231,7 @@ class SignaturesTest(unittest.TestCase):
         record, _ = self.upload_inputs()
         run.side_effect = subprocess.CalledProcessError(1, "cosign verify")
         with self.assertRaises(subprocess.CalledProcessError):
-            sigs.upload(record, DASHD / "dashd.pub")
+            sigs.upload(record)
         self.assertEqual([c.args[0][1] for c in run.call_args_list], ["verify-blob"])
         fetch.assert_not_called()
 
@@ -249,23 +252,79 @@ class SignaturesTest(unittest.TestCase):
                 fetch.side_effect = [None, {"layers": [layer]}]
                 run.return_value.stdout = json.dumps(output).encode()
                 with self.assertRaisesRegex(ValueError, "verified.*claims"):
-                    sigs.upload(record, self.root / "dashd.pub")
+                    sigs.upload(record)
 
     @patch("scripts.upload_sigs.subprocess.run")
     @patch("scripts.upload_sigs.fetch_manifest")
     def test_legacy_also_requires_verified_simple_signing_claims(self, fetch, run):
         digest = min(sigs.LEGACY)
         record = sigs.Signature(digest, sigs.legacy_payload(digest),
-                                (DASHD / (digest + ".cosig")).read_text().strip(), None)
+                                (DASHD / (digest + ".cosig")).read_text().strip(), None,
+                                sigs.legacy_key(DASHD))
         fetch.return_value = {"layers": [{"digest": "sha256:" + hashlib.sha256(record.payload).hexdigest(),
                                           "mediaType": sigs.MEDIA_TYPE,
                                           "annotations": {sigs.ANNOTATION: record.signature}}]}
         run.return_value.stdout = b"[{}]"
         with self.assertRaisesRegex(ValueError, "verified.*claims"):
-            sigs.upload(record, DASHD / "dashd.pub")
+            sigs.upload(record)
         run.return_value.stdout = b"[" + record.payload + b"]"
-        sigs.upload(record, DASHD / "dashd.pub")
+        sigs.upload(record)
         self.assertNotIn("-a", run.call_args.args[0])
+        for call in run.call_args_list:
+            args = call.args[0]
+            self.assertEqual(args[args.index("--key") + 1], str(DASHD / "dashd-p256.pub"))
+            self.assertEqual(args[args.index("--signature-digest-algorithm") + 1], "sha256")
+            self.assertNotIn("--insecure-ignore-tlog=true", args)
+
+    @patch("scripts.upload_sigs.subprocess.run")
+    @patch("scripts.upload_sigs.fetch_manifest")
+    def test_current_key_verifies_sha384_without_rekor(self, fetch, run):
+        record, layer = self.upload_inputs()
+        fetch.return_value = {"layers": [layer]}
+        run.return_value.stdout = json.dumps([self.claims]).encode()
+        sigs.upload(record)
+        for call in run.call_args_list:
+            args = call.args[0]
+            self.assertEqual(args[args.index("--key") + 1], str(self.root / "dashd.pub"))
+            self.assertEqual(args[args.index("--signature-digest-algorithm") + 1], "sha384")
+            self.assertIn("--insecure-ignore-tlog=true", args)
+
+    def test_versioned_payload_signed_by_legacy_key_is_rejected(self):
+        legacy = Path(self.private_key.parent, "legacy.key")
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout",
+                        "-out", legacy], check=True)
+        subprocess.run(["openssl", "pkey", "-in", legacy, "-pubout",
+                        "-out", self.root / "dashd-p256.pub"], check=True)
+        raw = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", legacy, self.payload])
+        self.sig.write_bytes(base64.b64encode(raw) + b"\n")
+        with self.assertRaisesRegex(ValueError, "signature verification failed"):
+            sigs.validate(self.root)
+
+    def test_repository_signatures_use_expected_keys(self):
+        records = {r.digest: r for r in sigs.validate(DASHD)}
+        self.assertLessEqual(sigs.LEGACY | {RELEASE_DIGEST}, set(records))
+        self.assertEqual(records[RELEASE_DIGEST].version, "24.0.6")
+        for digest, record in records.items():
+            legacy = digest in sigs.LEGACY
+            self.assertEqual(record.key, sigs.legacy_key(DASHD) if legacy else sigs.current_key(DASHD))
+            self.assertEqual(record.version is None, legacy)
+
+    def test_attestation_binds_current_key_to_yubikey(self):
+        root = ROOT / "attestations" / "yubico-piv-root.pem"
+        attestations = ROOT / "attestations" / "dashd"
+        fingerprint = subprocess.check_output(["openssl", "x509", "-in", root, "-noout",
+                                               "-fingerprint", "-sha256"], text=True)
+        self.assertEqual(fingerprint.strip().split("=")[1].replace(":", ""), YUBICO_PIV_ROOT_SHA256)
+        attested = subprocess.check_output(["openssl", "x509", "-in", attestations / "slot-9c.pem",
+                                            "-pubkey", "-noout"])
+        self.assertEqual(attested, (DASHD / "dashd.pub").read_bytes())
+        subprocess.run(["openssl", "verify", "-CAfile", root, "-untrusted",
+                        attestations / "intermediate-f9.pem", attestations / "slot-9c.pem"],
+                       check=True, capture_output=True)
+        der = subprocess.check_output(["openssl", "x509", "-in", attestations / "slot-9c.pem",
+                                       "-outform", "DER"])
+        policy = bytes.fromhex("060a2b0601040182c40a0308") + bytes.fromhex("04020302")
+        self.assertIn(policy, der)
 
     @patch("scripts.upload_sigs.HTTPSConnection")
     def test_registry_errors_and_redirects_stop_the_lookup(self, connect):
