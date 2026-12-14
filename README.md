@@ -10,10 +10,11 @@ This repo serves as a location to upload and preserve detached signatures, which
 
 ## Steps to Sign
 
-Use Cosign 2. From the `dashd/` directory, set `digest` to the **multi-arch index digest** for the release. This is the SHA-256 of the manifest list covering both `linux/amd64` and `linux/arm64`. Use the 64 lowercase hex characters without the `sha256:` prefix. Replace `24.0.6` with the release version.
+Use Cosign 2.6 or newer. Cosign 3 switched to the new bundle format by default, so the command keeps the legacy flags that produce the detached `.payload` and `.cosig` files. From the `dashd/` directory, set `digest` to the **multi-arch index digest** for the release. This is the SHA-256 of the manifest list covering both `linux/amd64` and `linux/arm64`. Use the 64 lowercase hex characters without the `sha256:` prefix. Replace `24.0.6` with the release version.
 
 ```sh
 cosign sign --key path/to/priv/key/dashd.key -a version=24.0.6 \
+  --new-bundle-format=false --use-signing-config=false \
   --output-payload "${digest}.payload" --output-signature "${digest}.cosig" \
   --upload=false "docker.io/dashpay/dashd@sha256:${digest}"
 ```
