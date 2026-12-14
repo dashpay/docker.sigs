@@ -10,7 +10,7 @@ This repo serves as a location to upload and preserve detached signatures, which
 
 ## Keys
 
-- `dashd/dashd.pub` is the current key: ECDSA P-384, generated on Pasta's YubiKey in PIV slot 9C with PIN and touch required for every signature. `attestations/dashd/` holds the YubiKey attestation for it. The attestation chains to [Yubico's PIV root CA](https://developers.yubico.com/PIV/Introduction/PIV_attestation.html) and shows the key was generated on the device and cannot be exported. Signatures use SHA-384 and have no Rekor entry.
+- `dashd/dashd.pub` is the current key: ECDSA P-384, generated on Pasta's YubiKey in PIV slot 9C with PIN and touch required for every signature. `attestations/dashd/` holds the YubiKey attestation for it. The attestation chains to [Yubico's PIV root CA](https://developers.yubico.com/PIV/Introduction/PIV_attestation.html) (`attestations/yubico-piv-root.pem`) and shows the key was generated on the device with PIN and touch policy ALWAYS, so it can't be exported through the card interface. The YubiKey's firmware (5.4.3) is affected by [YSA-2024-03 (EUCLEAK)](https://www.yubico.com/support/security-advisories/ysa-2024-03/), so someone holding the device, its PIN and lab equipment could in principle extract the key. Signatures use SHA-384 and have no Rekor entry.
 - `dashd/dashd-p256.pub` is the retired P-256 key that signed the six historical entries from 20.1.1 through 22.1.0.
 
 Pasta's PGP key signs both public keys (`.asc`).

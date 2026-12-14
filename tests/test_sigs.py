@@ -14,6 +14,7 @@ from scripts import upload_sigs as sigs
 ROOT = Path(__file__).resolve().parents[1]
 DASHD = ROOT / "dashd"
 RELEASE_DIGEST = "89d7f16dc4f8b17ddf6b25b695d28adc15d51a8c95f30c670f1e0ffefd412e65"
+YUBICO_PIV_ROOT_SHA256 = "63ECE914E54DD87915F34033C85AF4C0696BA1512F8ADD66CED738331207B546"
 DIGEST = "a" * 64
 SIGNATURE = base64.b64encode(bytes.fromhex("3006020101020101"))
 
@@ -301,20 +302,29 @@ class SignaturesTest(unittest.TestCase):
 
     def test_repository_signatures_use_expected_keys(self):
         records = {r.digest: r for r in sigs.validate(DASHD)}
-        self.assertEqual(set(records), sigs.LEGACY | {RELEASE_DIGEST})
+        self.assertLessEqual(sigs.LEGACY | {RELEASE_DIGEST}, set(records))
         self.assertEqual(records[RELEASE_DIGEST].version, "24.0.6")
-        self.assertEqual(records[RELEASE_DIGEST].key, sigs.current_key(DASHD))
-        for digest in sigs.LEGACY:
-            self.assertEqual(records[digest].key, sigs.legacy_key(DASHD))
+        for digest, record in records.items():
+            legacy = digest in sigs.LEGACY
+            self.assertEqual(record.key, sigs.legacy_key(DASHD) if legacy else sigs.current_key(DASHD))
+            self.assertEqual(record.version is None, legacy)
 
     def test_attestation_binds_current_key_to_yubikey(self):
+        root = ROOT / "attestations" / "yubico-piv-root.pem"
         attestations = ROOT / "attestations" / "dashd"
+        fingerprint = subprocess.check_output(["openssl", "x509", "-in", root, "-noout",
+                                               "-fingerprint", "-sha256"], text=True)
+        self.assertEqual(fingerprint.strip().split("=")[1].replace(":", ""), YUBICO_PIV_ROOT_SHA256)
         attested = subprocess.check_output(["openssl", "x509", "-in", attestations / "slot-9c.pem",
                                             "-pubkey", "-noout"])
         self.assertEqual(attested, (DASHD / "dashd.pub").read_bytes())
-        subprocess.run(["openssl", "verify", "-partial_chain", "-CAfile",
+        subprocess.run(["openssl", "verify", "-CAfile", root, "-untrusted",
                         attestations / "intermediate-f9.pem", attestations / "slot-9c.pem"],
                        check=True, capture_output=True)
+        der = subprocess.check_output(["openssl", "x509", "-in", attestations / "slot-9c.pem",
+                                       "-outform", "DER"])
+        policy = bytes.fromhex("060a2b0601040182c40a0308") + bytes.fromhex("04020302")
+        self.assertIn(policy, der)
 
     @patch("scripts.upload_sigs.HTTPSConnection")
     def test_registry_errors_and_redirects_stop_the_lookup(self, connect):
