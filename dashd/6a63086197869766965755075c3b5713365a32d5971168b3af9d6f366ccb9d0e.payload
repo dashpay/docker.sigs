@@ -1,0 +1,1 @@
+{"critical":{"identity":{"docker-reference":"index.docker.io/dashpay/dashd"},"image":{"docker-manifest-digest":"sha256:6a63086197869766965755075c3b5713365a32d5971168b3af9d6f366ccb9d0e"},"type":"cosign container image signature"},"optional":{"version":"24.0.7"}}
