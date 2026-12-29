@@ -14,6 +14,13 @@ concurrency:
 jobs:
   upload:
     runs-on: ubuntu-latest
+    # Docker Hub sign-in uses an OIDC connection: no Docker credential is stored.
+    # Docker matches the environment's name, case-sensitively, so keep it `release`.
+    # The connection ID is a variable of that environment and is not a secret.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,8 +42,9 @@ jobs:
       - name: Log in to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: dashpay
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
 
       - name: Verify and upload signatures
         run: |
